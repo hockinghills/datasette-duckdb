@@ -26,7 +26,42 @@ def _lit(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
+# SQLite's json_each / json_type semantics on top of DuckDB's (DuckDB returns JSON-encoded values and
+# its own type names: VARCHAR, UBIGINT, ...). Used by translate.py for json_each(...) and json_type(...).
+_SQLITE_JSON_MACROS = """
+CREATE OR REPLACE MACRO sqlite_json_type_name(t, v) AS CASE t
+    WHEN 'VARCHAR' THEN 'text' WHEN 'DOUBLE' THEN 'real' WHEN 'NULL' THEN 'null'
+    WHEN 'ARRAY' THEN 'array' WHEN 'OBJECT' THEN 'object'
+    WHEN 'BOOLEAN' THEN CASE WHEN CAST(v AS VARCHAR) = 'true' THEN 'true' ELSE 'false' END
+    ELSE 'integer' END;
+CREATE OR REPLACE MACRO sqlite_json_type(j) AS sqlite_json_type_name(json_type(CAST(j AS JSON)), CAST(j AS JSON));
+CREATE OR REPLACE MACRO sqlite_json_each(j) AS TABLE
+    SELECT key,
+           CASE WHEN type IN ('ARRAY', 'OBJECT') THEN CAST(value AS VARCHAR) ELSE value ->> '$' END AS value,
+           sqlite_json_type_name(type, value) AS type,
+           atom ->> '$' AS atom, id, parent, fullkey, path
+    FROM json_each(CAST(j AS JSON));
+"""
+
+
+def _setting_value(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    return _lit(str(v))
+
+
+def _as_list(pk):
+    if not pk:
+        return []
+    return [pk] if isinstance(pk, str) else list(pk)
+
+
 class DuckDBDatabase(Database):
+    # is_mutable stays True: in Datasette 0.65 it does not drive any write UI. False would advertise a
+    # "download database" link for a file that doesn't exist and count every table at startup with a
+    # one-hour limit. Writes are refused in connect(write=True) and execute_write_fn().
     def __init__(self, ds, name: str, config: dict):
         super().__init__(ds, is_mutable=True)
         self.engine = "duckdb"
@@ -34,10 +69,16 @@ class DuckDBDatabase(Database):
         self._tables: dict[str, dict] = {}  # name -> {kind, pk, columns}
         self._fks: dict[str, list[dict]] = defaultdict(list)  # table -> outgoing fks
         self._files: list[str] = []
+        self._sqlite_files: list[str] = []
         self._base = duckdb.connect(config.get("file", ":memory:"), read_only=bool(config.get("file")))
         for k, v in (config.get("settings") or {}).items():
-            self._base.execute(f"SET {k} = {_lit(str(v))}")
+            self._base.execute(f"SET {k} = {_setting_value(v)}")
+        self._base.execute(_SQLITE_JSON_MACROS)
         self._build()
+        self.identifiers = frozenset(
+            [n.lower() for n in self._tables] + [c[0].lower() for i in self._tables.values() for c in i["columns"]]
+        )
+        self._lock_down()
 
     # ---------- setup ----------
     def _build(self):
@@ -45,6 +86,8 @@ class DuckDBDatabase(Database):
         exclude = set(cfg.get("exclude", []))
         pks = cfg.get("primary_keys", {})
 
+        if cfg.get("attach"):
+            self._base.execute("INSTALL sqlite; LOAD sqlite;")
         for alias, path in (cfg.get("attach") or {}).items():
             self._attach_sqlite(alias, path, exclude, pks)
 
@@ -53,27 +96,28 @@ class DuckDBDatabase(Database):
             files = sorted(globlib.glob(pattern, recursive=True))
             if not files:
                 raise ValueError(f"datasette-duckdb: no Parquet files match {pattern!r} for table {table!r}")
+            files = [os.path.abspath(f) for f in files]
             self._files += files
-            src = f"read_parquet({_lit(pattern)}, hive_partitioning = true, union_by_name = true"
-            pk = pks.get(table)
-            if isinstance(pk, str):
-                pk = [pk]
-            if not pk:
-                cols = [r[0] for r in self._base.execute(f"DESCRIBE SELECT * FROM {src})").fetchall()]
-                if "id" in cols:
-                    pk = ["id"]
-                else:
-                    # no key column: (file, row-in-file) is stable and unique
-                    src += ", filename = true, file_row_number = true"
-                    pk = ["filename", "file_row_number"]
-            self._base.execute(f"CREATE OR REPLACE VIEW {_q(table)} AS SELECT * FROM {src})")
+            # Only trust a key the config declares: verifying uniqueness of a column across a large
+            # dataset at startup is too expensive, and a non-unique key breaks keyset pagination.
+            # Without one, (file, row-in-file) is stable and unique.
+            pk = _as_list(pks.get(table)) or ["filename", "file_row_number"]
+            row_ids = pk == ["filename", "file_row_number"]
+            self._base.execute(f"CREATE OR REPLACE VIEW {_q(table)} AS SELECT * FROM {self._parquet_source(files, row_ids)}")
             self._tables[table] = {"kind": "parquet", "pk": pk}
 
         for table, fks in (cfg.get("foreign_keys") or {}).items():
+            if not isinstance(fks, dict):
+                raise ValueError(f"datasette-duckdb: foreign_keys.{table} must map column -> 'table.column'")
             for column, target in fks.items():
-                other_table, other_column = target.split(".", 1)
+                if not isinstance(target, str) or target.count(".") != 1 or "" in target.split("."):
+                    raise ValueError(
+                        f"datasette-duckdb: foreign_keys.{table}.{column} is {target!r}; expected 'table.column'"
+                    )
+                other_table, other_column = target.split(".")
                 self._fks[table] = [f for f in self._fks[table] if f["column"] != column]
-                self._fks[table].append({"column": column, "other_table": other_table, "other_column": other_column})
+                self._fks[table].append({"column": column, "other_table": other_table, "other_column": other_column,
+                                         "on_update": "NO ACTION", "on_delete": "NO ACTION", "match": "NONE"})
 
         for name, info in self._tables.items():
             info["columns"] = self._base.execute(f"DESCRIBE {_q(name)}").fetchall()
@@ -86,16 +130,45 @@ class DuckDBDatabase(Database):
             [("view" if i["kind"] == "view" else "table", n) for n, i in self._tables.items()],
         )
 
+    @staticmethod
+    def _parquet_source(files: list[str], row_ids: bool) -> str:
+        # The glob is expanded here, at startup, into an explicit file list: the lockdown below can
+        # then allow exactly these files rather than whole directories (DuckDB needs directory access
+        # to expand a glob itself). Hive partition columns still come from the paths.
+        opts = ["hive_partitioning = true", "union_by_name = true"]
+        if row_ids:
+            opts += ["filename = true", "file_row_number = true"]
+        return f"read_parquet([{', '.join(_lit(f) for f in files)}], {', '.join(opts)})"
+
+    def _lock_down(self):
+        """Users can run their own SQL. Without this, DuckDB's file functions (read_csv, read_text,
+        read_parquet, COPY, ATTACH) would read or write any path the server can reach. Allow only the
+        configured files (exactly those files: no directories), stop extension installs/loads, and lock
+        the configuration so SQL can't undo it."""
+        paths = sorted(set(self._files))
+        self._base.execute("SET allowed_directories = []")
+        self._base.execute(f"SET allowed_paths = [{', '.join(_lit(x) for x in paths)}]")
+        self._base.execute("SET enable_external_access = false")
+        self._base.execute("SET autoinstall_known_extensions = false")
+        self._base.execute("SET autoload_known_extensions = false")
+        self._base.execute("SET lock_configuration = true")
+
     def _attach_sqlite(self, alias, path, exclude, pks):
-        path = os.path.expanduser(path)
+        path = os.path.abspath(os.path.expanduser(path))
         self._files.append(path)
-        self._base.execute("INSTALL sqlite; LOAD sqlite;")
+        self._sqlite_files.append(path)
         self._base.execute(f"ATTACH {_lit(path)} AS {_q(alias)} (TYPE sqlite, READ_ONLY)")
         lite = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         rows = lite.execute("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table','view')").fetchall()
-        fts = [n for n, _t, sql in rows if sql and "VIRTUAL TABLE" in sql.upper()]
+        # FTS virtual tables and their shadow tables are SQLite-internal; DuckDB can't query them.
+        skip = {n for n, _t, sql in rows if sql and "VIRTUAL TABLE" in sql.upper()}
+        try:
+            skip |= {r[1] for r in lite.execute("PRAGMA table_list") if r[2] in ("shadow", "virtual")}
+        except sqlite3.Error:  # SQLite < 3.37: fall back to the known FTS3/4/5 shadow suffixes
+            suffixes = ("_data", "_idx", "_content", "_docsize", "_config", "_segments", "_segdir", "_stat")
+            skip |= {v + s for v in list(skip) for s in suffixes}
         for name, type_, _sql in rows:
-            if name.startswith("sqlite_") or name in exclude or any(name.startswith(f) for f in fts):
+            if name.startswith("sqlite_") or name in exclude or name in skip:
                 continue
             if name in self._tables:
                 continue  # an earlier source wins
@@ -104,16 +177,23 @@ class DuckDBDatabase(Database):
                 self._tables[name] = {"kind": "view", "pk": []}
                 continue
             declared = [r[1] for r in sorted(lite.execute(f"PRAGMA table_info({_q(name)})"), key=lambda r: r[5]) if r[5]]
-            pk = pks.get(name) or declared
-            if isinstance(pk, str):
-                pk = [pk]
+            pk = _as_list(pks.get(name)) or declared
             if pk:
                 self._base.execute(f"CREATE OR REPLACE VIEW {_q(name)} AS SELECT * FROM {_q(alias)}.{_q(name)}")
             else:
                 self._base.execute(f"CREATE OR REPLACE VIEW {_q(name)} AS SELECT rowid, * FROM {_q(alias)}.{_q(name)}")
             self._tables[name] = {"kind": "sqlite", "pk": pk}
-            for _id, _seq, other, frm, to, *_ in lite.execute(f"PRAGMA foreign_key_list({_q(name)})"):
-                self._fks[name].append({"column": frm, "other_table": other, "other_column": to})
+            # PRAGMA foreign_key_list: id, seq, table, from, to, on_update, on_delete, match.
+            # Rows sharing an id form one composite constraint, which Datasette can't represent: skip those.
+            constraints = defaultdict(list)
+            for row in lite.execute(f"PRAGMA foreign_key_list({_q(name)})"):
+                constraints[row[0]].append(row)
+            for parts in constraints.values():
+                if len(parts) != 1:
+                    continue
+                _id, _seq, other, frm, to, on_update, on_delete, match = parts[0]
+                self._fks[name].append({"column": frm, "other_table": other, "other_column": to,
+                                        "on_update": on_update, "on_delete": on_delete, "match": match})
         lite.close()
 
     # ---------- connections ----------
@@ -152,7 +232,7 @@ class DuckDBDatabase(Database):
             return cols, rows
         if name == "foreign_key_list":
             cols = ["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"]
-            return cols, [[i, 0, f["other_table"], f["column"], f["other_column"], "NO ACTION", "NO ACTION", "NONE"]
+            return cols, [[i, 0, f["other_table"], f["column"], f["other_column"], f["on_update"], f["on_delete"], f["match"]]
                           for i, f in enumerate(self._fks.get(arg, []))]
         if name in ("index_list", "index_info", "index_xinfo"):
             return ["seq", "name", "unique", "origin", "partial"], []
@@ -180,6 +260,8 @@ class DuckDBDatabase(Database):
         return table in self._tables and self._tables[table]["kind"] != "view"
 
     async def attached_databases(self):
+        # Attached SQLite files are an implementation detail: their tables are exposed as views in
+        # this database. Datasette would otherwise query them as SQLite attachments (PRAGMA x.table_info).
         return []
 
     def _visible_columns(self, table):

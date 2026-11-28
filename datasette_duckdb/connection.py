@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import decimal
 import json
@@ -40,7 +41,19 @@ class Row(tuple):
 
 
 def _json_default(v):
+    # json.dumps calls this for values it can't encode. Bytes nested in a LIST/STRUCT use Datasette's
+    # own JSON shape for binary; returning them unchanged would make json.dumps fail.
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return {"$base64": True, "encoded": base64.b64encode(bytes(v)).decode()}
     return _convert(v)
+
+
+def _decimal(v: decimal.Decimal):
+    """Keep DECIMALs exact: integers stay ints; a float only when it round-trips; otherwise text."""
+    if v == v.to_integral_value():
+        return int(v)
+    f = float(v)
+    return f if decimal.Decimal(repr(f)) == v else str(v)
 
 
 def _convert(v):
@@ -51,7 +64,7 @@ def _convert(v):
     if isinstance(v, (dt.date, dt.time)):
         return v.isoformat()
     if isinstance(v, decimal.Decimal):
-        return float(v)
+        return _decimal(v)
     if isinstance(v, uuid.UUID):
         return str(v)
     if isinstance(v, dt.timedelta):
@@ -67,7 +80,7 @@ def _sqlite_error(e: Exception) -> Exception:
     errors and to skip facet suggestions that don't apply. Mirror it."""
     if isinstance(e, duckdb.InterruptException):
         return sqlite3.OperationalError("interrupted")
-    return sqlite3.OperationalError(str(e).split("\n\nLINE ")[0])
+    return sqlite3.OperationalError(str(e))
 
 
 _PRAGMA = re.compile(r"""^\s*pragma\s+(\w+)\s*(?:\(\s*[\["']?([^\]"')]*)[\]"']?\s*\))?\s*;?\s*$""", re.I)
@@ -93,7 +106,8 @@ class Cursor:
                 self._index = {c: i for i, c in enumerate(columns)}
                 return self
         self._buffer = None
-        translated = to_duckdb(sql)
+        identifiers = self._conn._catalog.identifiers if self._conn._catalog is not None else frozenset()
+        translated = to_duckdb(sql, identifiers)
         try:
             self._cur = self._conn._raw.execute(translated, bind_params(translated, parameters))
         except duckdb.Error as e:
@@ -165,7 +179,9 @@ class Connection:
     # sqlite3 API bits Datasette touches
     def set_progress_handler(self, handler, n):
         """Datasette sets a handler that returns 1 once its time limit has passed. SQLite polls it
-        during execution; DuckDB has no such hook, so a watchdog thread polls it and interrupts."""
+        during execution; DuckDB has no such hook, so a watchdog thread polls it and interrupts.
+        The thread exists only while a query runs (Datasette clears the handler afterwards); a 20 ms
+        poll keeps short limits (facet suggestions default to 50 ms) accurate at negligible cost."""
         if self._watchdog:
             self._stop.set()
             self._watchdog.join()
@@ -175,7 +191,7 @@ class Connection:
         self._stop = threading.Event()
 
         def watch(stop=self._stop):
-            while not stop.wait(0.01):
+            while not stop.wait(0.02):
                 if handler():
                     self._raw.interrupt()
                     return

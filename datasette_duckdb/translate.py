@@ -4,11 +4,17 @@ The heavy lifting is sqlglot's sqlite -> duckdb transpiler. On top of it, a few 
 the places where the two engines genuinely behave differently:
 
 * double-quoted string literals ("????-??-*", "") that SQLite tolerates but DuckDB reads as identifiers
-* json_type() returns 'ARRAY' in DuckDB but 'array' in SQLite (Datasette compares against lowercase)
-* json_each() returns JSON-encoded values in DuckDB but plain values in SQLite
+* json_each() / json_type(): DuckDB returns JSON-encoded values and its own type names, so they map
+  to the sqlite_json_each / sqlite_json_type macros (database.py), which return what SQLite returns
 * GLOB / LIKE against non-text columns (timestamps, numbers): SQLite coerces, DuckDB needs a cast
 * date(x) is NULL for non-dates in SQLite but an error in DuckDB's CAST: use TRY_CAST
 * x != '' / x = '' on a non-text column: SQLite just compares, DuckDB fails converting '' -> compare as text
+* `inner` is a reserved word in DuckDB; Datasette uses it as a CTE name
+
+Textual rewrites run only outside string literals, so values inside quotes are never altered.
+
+Parameters: sqlglot turns SQLite's :name into DuckDB's $name, and leaves positional ? as is;
+bind_params() matches Datasette's dict / sequence parameters to those two styles.
 """
 from __future__ import annotations
 
@@ -18,18 +24,42 @@ from functools import lru_cache
 import sqlglot
 from sqlglot import exp
 
-# "literal" after an operator: SQLite treats an unknown double-quoted identifier as a string.
-_DQ_LITERAL = re.compile(r'(?i)(\bglob\s+|\blike\s+|[=<>!]=?\s*)"([^"]*)"')
 _IDENT_OK = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# "text" after an operator. SQLite treats a double-quoted word that isn't a column as a string.
+_DQ_AFTER_OP = re.compile(r'(?i)(\bglob\s+|\blike\s+|[=<>!]=?\s*)"([^"]*)"')
 
 # Datasette's array facet: `json_each([inner].col) j join inner` (SQLite lets the table-valued
-# function reference a table joined after it). DuckDB wants the table first, then a lateral unnest.
+# function reference a table joined after it). DuckDB wants the table first, then a lateral call.
 _ARRAY_FACET = re.compile(
-    r"json_each\(\s*_inner\.(\[[^\]]+\]|\"[^\"]+\"|\w+)\s*\)\s+j\s+join\s+_inner\b",
-    re.IGNORECASE,
+    r"json_each\(\s*_inner\.(\[[^\]]+\]|\"[^\"]+\"|\w+)\s*\)\s+j\s+join\s+_inner\b", re.IGNORECASE
 )
-# Generic `json_each(expr)` used as a table source, e.g. `select value from json_each(t.col)`.
-_JSON_EACH = re.compile(r"\bjson_each\(\s*([^()]+?)\s*\)", re.IGNORECASE)
+_JSON_FN = re.compile(r"\bjson_(each|type)\s*\(", re.IGNORECASE)
+
+
+def _split_literals(sql: str):
+    """Return (is_literal, text) chunks, where literals are '...' strings (with '' escapes)."""
+    out, i, n = [], 0, len(sql)
+    while i < n:
+        j = sql.find("'", i)
+        if j == -1:
+            out.append((False, sql[i:]))
+            break
+        out.append((False, sql[i:j]))
+        k = j + 1
+        while k < n:
+            if sql[k] == "'":
+                if k + 1 < n and sql[k + 1] == "'":
+                    k += 2
+                    continue
+                break
+            k += 1
+        out.append((True, sql[j:k + 1]))
+        i = k + 1
+    return out
+
+
+def _outside_literals(sql: str, fn) -> str:
+    return "".join(text if lit else fn(text) for lit, text in _split_literals(sql))
 
 
 def _unquote_ident(s: str) -> str:
@@ -38,42 +68,32 @@ def _unquote_ident(s: str) -> str:
     return s
 
 
-def _rename_inner(sql: str) -> str:
-    """`inner` is a reserved word in DuckDB; Datasette uses it as a CTE name in facet SQL."""
-    if not re.search(r"(?i)\bwith\s+inner\s+as\b", sql):
-        return sql
-    sql = re.sub(r"(?i)\bwith\s+inner\s+as\b", "with _inner as", sql)
-    sql = sql.replace("[inner]", "_inner")
-    sql = re.sub(r"(?i)\binner\.", "_inner.", sql)
-    sql = re.sub(r"(?i)\b(join|from)\s+inner\b", r"\1 _inner", sql)
-    return sql
-
-
-def _pre(sql: str) -> str:
+def _pre(sql: str, identifiers: frozenset) -> str:
     def dq(m):
         op, body = m.group(1), m.group(2)
+        if body.lower() in identifiers:
+            return m.group(0)  # a real column or table: keep it an identifier
         if body == "" or not _IDENT_OK.match(body):
             return f"{op}'{body.replace(chr(39), chr(39) * 2)}'"
         return m.group(0)
 
-    sql = _DQ_LITERAL.sub(dq, sql)
-    sql = _rename_inner(sql)
-    sql = _ARRAY_FACET.sub(
-        lambda m: f"_inner, unnest(json_extract_string(_inner.\"{_unquote_ident(m.group(1))}\", '$[*]')) AS j(value)",
-        sql,
-    )
-    sql = _JSON_EACH.sub(lambda m: f"(SELECT unnest(json_extract_string({m.group(1)}, '$[*]')) AS value)", sql)
-    return sql
+    def rewrite(chunk: str) -> str:
+        chunk = _DQ_AFTER_OP.sub(dq, chunk)
+        if re.search(r"(?i)\bwith\s+inner\s+as\b", chunk):
+            chunk = re.sub(r"(?i)\bwith\s+inner\s+as\b", "with _inner as", chunk)
+            chunk = chunk.replace("[inner]", "_inner")
+            chunk = re.sub(r"(?i)(?<![\w.])inner\.", "_inner.", chunk)
+            chunk = re.sub(r"(?i)\b(join|from)\s+inner\b(?!\s+join)", r"\1 _inner", chunk)
+        chunk = _ARRAY_FACET.sub(
+            lambda m: f'_inner, sqlite_json_each(_inner."{_unquote_ident(m.group(1))}") AS j', chunk
+        )
+        return _JSON_FN.sub(lambda m: f"sqlite_json_{m.group(1).lower()}(", chunk)
+
+    return _outside_literals(sql, rewrite)
 
 
 def _fix_tree(tree: exp.Expression) -> exp.Expression:
     def visit(node):
-        # json_type(x) -> lower(json_type(x)) so 'ARRAY' compares equal to Datasette's 'array'
-        if isinstance(node, (exp.JSONType,)) or (
-            isinstance(node, exp.Anonymous) and str(node.this).lower() == "json_type"
-        ):
-            if not isinstance(node.parent, exp.Lower):
-                return exp.Lower(this=node.copy())
         # SQLite date(x): NULL when x isn't a date -> TRY_CAST(x AS DATE)
         if isinstance(node, exp.Date) and len(node.expressions) == 0 and node.this is not None:
             return exp.TryCast(this=node.this.copy(), to=exp.DataType.build("DATE"))
@@ -93,28 +113,28 @@ def _fix_tree(tree: exp.Expression) -> exp.Expression:
     return tree.transform(visit)
 
 
+_PASSTHROUGH = ("pragma ", "copy ", "attach ", "install ", "load ", "set ", "describe ", "summarize ")
+
+
 @lru_cache(maxsize=4096)
-def to_duckdb(sql: str) -> str:
-    stripped = sql.strip()
-    low = stripped.lower()
-    # DuckDB understands these as-is (or they're DuckDB-native already)
-    if low.startswith(("pragma ", "copy ", "attach ", "install ", "load ", "set ", "describe ", "summarize ")):
+def to_duckdb(sql: str, identifiers: frozenset = frozenset()) -> str:
+    """identifiers: lower-cased table and column names, so "quoted" names are never taken for strings."""
+    if sql.strip().lower().startswith(_PASSTHROUGH):
         return sql
-    pre = _pre(sql)
+    pre = _pre(sql, identifiers)
     try:
         trees = sqlglot.parse(pre, read="sqlite")
     except sqlglot.errors.ParseError:
-        # Not SQLite-parsable: maybe it's DuckDB-native SQL a user typed. Let DuckDB decide.
-        return pre
-    out = [_fix_tree(t).sql(dialect="duckdb") for t in trees if t is not None]
-    return ";\n".join(out)
+        # Not SQLite-parsable: most likely DuckDB-native SQL a user typed. Hand it to DuckDB untouched.
+        return sql
+    return ";\n".join(_fix_tree(t).sql(dialect="duckdb") for t in trees if t is not None)
 
 
 _PARAM = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 
 
 def bind_params(sql: str, params):
-    """Datasette passes a dict (named) or a sequence (positional '?')."""
+    """Datasette passes a dict (named, :name -> $name after translation) or a sequence (positional ?)."""
     if params is None:
         return None
     if isinstance(params, dict):

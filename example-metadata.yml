@@ -15,5 +15,6 @@ plugins:
       exclude: [records, nodes, edges, property_keys, node_labels, node_props_int, node_props_text,
                 node_props_real, node_props_bool, node_props_json, edge_props_int, edge_props_text,
                 edge_props_real, edge_props_bool, edge_props_json, sqlite_sequence]
+      primary_keys: {records: id, tagged: id}
       foreign_keys:
         records: {document_id: documents.id}

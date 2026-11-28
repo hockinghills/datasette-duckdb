@@ -17,6 +17,15 @@ def ds(tmp_path_factory):
         INSERT INTO links VALUES (1, 2, 'cites'), (2, 3, 'cites'), (3, 1, 'replies');
         CREATE VIEW link_kinds AS SELECT kind, count(*) AS n FROM links GROUP BY kind;
         CREATE VIRTUAL TABLE docs_fts USING fts5(title, content='docs', content_rowid='id');
+        CREATE TABLE docs_fts_archive (id INTEGER PRIMARY KEY, note TEXT);  -- not an FTS shadow table
+        INSERT INTO docs_fts_archive VALUES (1, 'kept');
+        CREATE TABLE spaced (id INTEGER PRIMARY KEY, "left column" TEXT, "right column" TEXT);
+        INSERT INTO spaced VALUES (1, 'a', 'a'), (2, 'a', 'b');
+        CREATE TABLE pairs (a INTEGER, b INTEGER, PRIMARY KEY (a, b));
+        INSERT INTO pairs VALUES (1, 1);
+        CREATE TABLE pair_refs (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, doc INTEGER REFERENCES docs(id) ON DELETE CASCADE,
+                                FOREIGN KEY (a, b) REFERENCES pairs(a, b));
+        INSERT INTO pair_refs VALUES (1, 1, 1, 1);
     """)
     lite.commit(); lite.close()
     # Parquet side: hive-partitioned records with timestamps and a native LIST column; a file with no id
@@ -30,12 +39,19 @@ def ds(tmp_path_factory):
         FROM range(1, 301) t(i))
       TO '{d}/records' (FORMAT parquet, PARTITION_BY (month))""")
     c.execute(f"COPY (SELECT range AS n, 'v' || range AS label FROM range(5)) TO '{d}/nokey.parquet' (FORMAT parquet)")
+    c.execute(f"""COPY (SELECT 1 AS id, CAST('12345678901234567890123' AS DECIMAL(38,0)) AS big, CAST(1.10 AS DECIMAL(10,2)) AS small,
+                       CAST(0.1 AS DECIMAL(38,30)) AS precise, [CAST('\\x00\\xff' AS BLOB)] AS blobs)
+                 TO '{d}/typed.parquet' (FORMAT parquet)""")
+    (d / "secret.txt").write_text("do not serve me")
     metadata = {"plugins": {"datasette-duckdb": {"inv": {
-        "parquet": {"records": f"{d}/records/**/*.parquet", "nokey": f"{d}/nokey.parquet"},
+        "parquet": {"records": f"{d}/records/**/*.parquet", "nokey": f"{d}/nokey.parquet", "typed": f"{d}/typed.parquet"},
         "attach": {"side": str(d / "side.db")},
+        "primary_keys": {"records": "id", "typed": "id"},
         "foreign_keys": {"records": {"doc_id": "docs.id"}},
     }}}}
-    return Datasette(metadata=metadata, settings={"sql_time_limit_ms": 3000})
+    ds = Datasette(metadata=metadata, settings={"sql_time_limit_ms": 3000})
+    ds._test_dir = d
+    return ds
 
 
 async def get(ds, path, status=200):
@@ -48,8 +64,8 @@ async def get(ds, path, status=200):
 async def test_lists_tables_and_views(ds):
     data = (await get(ds, "/inv.json")).json()
     tables = {t["name"]: t for t in data["tables"]}
-    assert {"records", "nokey", "docs", "links"} <= set(tables)
-    assert "docs_fts" not in tables  # FTS internals not exposed
+    assert {"records", "nokey", "docs", "links", "docs_fts_archive"} <= set(tables)
+    assert not {n for n in tables if n.startswith("docs_fts") and n != "docs_fts_archive"}  # FTS + shadows hidden
     assert tables["records"]["primary_keys"] == ["id"]
     assert tables["nokey"]["primary_keys"] == ["filename", "file_row_number"]
     assert tables["links"]["primary_keys"] == []  # rowid table
@@ -147,3 +163,82 @@ async def test_time_limit(ds):
 async def test_read_only(ds):
     r = await ds.client.get("/inv.json?sql=delete+from+records")
     assert r.status_code == 400
+
+
+async def sql(ds, query, status=200, **params):
+    r = await ds.client.get("/inv.json", params={"sql": query, "_shape": "array", **params})
+    assert r.status_code == status, (query, r.status_code, r.text[:300])
+    return r.json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", [
+    "select * from read_csv('{d}/secret.txt')",
+    "select * from read_text('{d}/secret.txt')",
+    "select * from read_text('/etc/passwd')",
+    "select * from read_parquet('/etc/*.parquet')",
+])
+async def test_files_outside_configured_data_are_blocked(ds, query):
+    r = await ds.client.get("/inv.json", params={"sql": query.format(d=ds._test_dir), "_shape": "array"})
+    assert r.status_code == 400
+    assert "do not serve me" not in r.text and "root:" not in r.text
+
+
+@pytest.mark.asyncio
+async def test_lockdown_cannot_be_undone_from_sql(ds):
+    r = await ds.client.get("/inv.json", params={"sql": "select set_config('enable_external_access', 'true')"})
+    assert r.status_code == 400
+    # configured data still readable after lockdown
+    assert (await sql(ds, "select count(*) as n from records"))[0]["n"] == 300
+
+
+@pytest.mark.asyncio
+async def test_quoted_identifiers_are_not_strings(ds):
+    rows = await sql(ds, 'select id from spaced where "left column" = "right column"')
+    assert rows == [{"id": 1}]
+
+
+@pytest.mark.asyncio
+async def test_string_literals_are_never_rewritten(ds):
+    rows = await sql(ds, "select 'with inner as' as a, 'json_each(x)' as b, 'json_type(y)' as c")
+    assert rows == [{"a": "with inner as", "b": "json_each(x)", "c": "json_type(y)"}]
+
+
+@pytest.mark.asyncio
+async def test_json_each_keeps_sqlite_columns_and_types(ds):
+    rows = await sql(ds, "select key, value, type from json_each('[10, \"x\", [1], true]')")
+    assert [(r["key"], r["value"], r["type"]) for r in rows] == [
+        ("0", "10", "integer"), ("1", "x", "text"), ("2", "[1]", "array"), ("3", "true", "true")]
+    assert (await sql(ds, "select json_type('[1]') as t"))[0]["t"] == "array"
+
+
+@pytest.mark.asyncio
+async def test_exact_decimals_and_nested_binary(ds):
+    row = (await get(ds, "/inv/typed/1.json?_shape=array")).json()[0]
+    assert row["big"] == 12345678901234567890123
+    assert row["small"] == 1.1
+    assert row["precise"] == "0.100000000000000000000000000000" or row["precise"] == 0.1
+    assert row["blobs"] == '[{"$base64": true, "encoded": "AP8="}]'
+
+
+@pytest.mark.asyncio
+async def test_composite_foreign_keys_skipped_and_actions_read(ds):
+    table = (await get(ds, "/inv.json")).json()["tables"]
+    pair_refs = next(t for t in table if t["name"] == "pair_refs")
+    assert [(f["column"], f["other_table"]) for f in pair_refs["foreign_keys"]["outgoing"]] == [("doc", "docs")]
+    columns, rows = ds.databases["inv"].pragma("foreign_key_list", "pair_refs")
+    assert [dict(zip(columns, r))["on_delete"] for r in rows] == ["CASCADE"]
+
+
+@pytest.mark.asyncio
+async def test_parquet_without_configured_key_uses_file_row(ds):
+    data = (await get(ds, "/inv.json")).json()
+    assert {t["name"]: t["primary_keys"] for t in data["tables"]}["nokey"] == ["filename", "file_row_number"]
+
+
+def test_bad_foreign_key_config_is_explained(tmp_path):
+    import duckdb as _d
+    _d.connect().execute(f"COPY (SELECT 1 AS id) TO '{tmp_path}/x.parquet' (FORMAT parquet)")
+    from datasette_duckdb.database import DuckDBDatabase
+    with pytest.raises(ValueError, match="expected 'table.column'"):
+        DuckDBDatabase(Datasette(), "x", {"parquet": {"x": f"{tmp_path}/x.parquet"}, "foreign_keys": {"x": {"id": "nodot"}}})
