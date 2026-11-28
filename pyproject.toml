@@ -1,0 +1,24 @@
+[project]
+name = "datasette-duckdb"
+version = "0.1.0"
+description = "Serve Parquet files and attached SQLite databases through DuckDB, in Datasette"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["datasette>=0.65,<0.66", "duckdb>=1.1", "sqlglot>=26"]
+
+[project.entry-points.datasette]
+duckdb = "datasette_duckdb"
+
+[project.optional-dependencies]
+test = ["pytest", "pytest-asyncio", "httpx"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["datasette_duckdb"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "module"
