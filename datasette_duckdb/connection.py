@@ -17,6 +17,7 @@ import re
 import sqlite3
 import threading
 import uuid
+import weakref
 
 import duckdb
 
@@ -90,6 +91,9 @@ class Cursor:
     def __init__(self, conn: "Connection"):
         self._conn = conn
         self._cur = None
+        # Each wrapper cursor gets its own DuckDB cursor: executing on a shared DuckDB connection
+        # would replace the results another cursor is still reading.
+        self._duck = None
         self._buffer = None
         self._index = {}
         self.description = None
@@ -108,8 +112,13 @@ class Cursor:
         self._buffer = None
         identifiers = self._conn._catalog.identifiers if self._conn._catalog is not None else frozenset()
         translated = to_duckdb(sql, identifiers)
+        if self._duck is None:
+            self._duck = self._conn._raw.cursor()
+            self._conn._cursors.add(self)
         try:
-            self._cur = self._conn._raw.execute(translated, bind_params(translated, parameters))
+            if self._conn._catalog is not None:
+                self._conn._catalog.check_query(self._duck, translated)
+            self._cur = self._duck.execute(translated, bind_params(translated, parameters))
         except duckdb.Error as e:
             raise _sqlite_error(e) from e
         self.description = self._cur.description
@@ -157,8 +166,14 @@ class Cursor:
                 return
             yield r
 
+    def interrupt(self):
+        if self._duck is not None:
+            self._duck.interrupt()
+
     def close(self):
-        pass
+        if self._duck is not None:
+            self._duck.close()
+            self._duck = None
 
 
 class Connection:
@@ -167,6 +182,7 @@ class Connection:
     def __init__(self, raw: duckdb.DuckDBPyConnection, catalog=None):
         self._raw = raw
         self._catalog = catalog
+        self._cursors: "weakref.WeakSet[Cursor]" = weakref.WeakSet()
         self._watchdog = None
         self._stop = threading.Event()
 
@@ -193,7 +209,8 @@ class Connection:
         def watch(stop=self._stop):
             while not stop.wait(0.02):
                 if handler():
-                    self._raw.interrupt()
+                    for cursor in list(self._cursors):
+                        cursor.interrupt()
                     return
 
         self._watchdog = threading.Thread(target=watch, daemon=True)

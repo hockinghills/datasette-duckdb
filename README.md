@@ -39,6 +39,12 @@ Datasette lets visitors run their own SQL. DuckDB can read files (`read_csv`, `r
 - disables extension auto-install and auto-load
 - sets `lock_configuration = true`, so SQL can't turn any of this back on
 
+Every query is also checked with DuckDB's own parser (the one that runs it) before it executes:
+exactly **one SELECT** statement; tables only from this database's exposed list (so `exclude`d tables
+and other catalogs stay unreachable, and `'file.parquet'` scans are refused); table functions only
+from a short allowlist (`json_each`, `range`, `unnest`, ...; no `read_*`, `sqlite_scan`, `duckdb_*`);
+no `current_setting()`. The check is cached per query and costs well under a millisecond.
+
 Query time limits (`sql_time_limit_ms`) apply too. New Parquet files are picked up on restart.
 
 ## Keys
@@ -64,7 +70,7 @@ or `rowid`. Composite SQLite foreign keys are skipped, since Datasette can only 
 | Table, row, database and index pages | ✅ | |
 | Filters: exact, contains, gt/lt, in, isnull, glob, date, arraycontains | ✅ | GLOB/LIKE on non-text columns are cast to text, as SQLite does implicitly |
 | Column facets and suggestions | ✅ | |
-| Date facets (`_facet_date`) | ✅ | Was disabled in datasette-parquet. `date(x)` → `TRY_CAST(x AS DATE)` keeps SQLite's NULL-on-non-date |
+| Date facets (`_facet_date`) | ✅ | Was disabled in datasette-parquet. `date(x)` → `TRY_CAST(x AS DATE)` keeps SQLite's NULL-on-non-date; `date(x, '+1 day', 'start of month', ...)` modifiers are translated, unsupported ones are an error |
 | Array facets and `arraycontains` | ✅ | Was disabled. Works on JSON-text arrays **and** native Parquet LIST columns. `json_each`/`json_type` map to macros that return SQLite's columns, values and type names |
 | Keyset pagination | ✅ | Tables report as tables (not views), so deep pages stay fast |
 | Foreign-key labels, incoming FK counts | ✅ | From SQLite FKs and the `foreign_keys` config |
@@ -73,6 +79,7 @@ or `rowid`. Composite SQLite foreign keys are skipped, since Datasette can only 
 | Joins across Parquet and SQLite | ✅ | |
 | Query time limits | ✅ | Was missing (unsafe for public instances). `sql_time_limit_ms` and `_timelimit` interrupt DuckDB |
 | File access restricted to configured data | ✅ | See Security |
+| `json_each` value types | ◐ | Values come back as text (booleans as `1`/`0`): a DuckDB column has one type, while SQLite mixes integer/real/text per row. Cast to compare numerically |
 | Exact DECIMALs, binary inside LIST/STRUCT | ✅ | Decimals stay exact (int, float only if it round-trips, else text); nested bytes use Datasette's `$base64` shape |
 | Hive partition columns as filters | ✅ | |
 | Full-text search (`_search`) | ❌ | SQLite FTS5 can't be queried through DuckDB. Options: DuckDB's `fts` extension, or serve search from the SQLite database directly |

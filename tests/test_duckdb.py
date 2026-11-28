@@ -43,9 +43,11 @@ def ds(tmp_path_factory):
                        CAST(0.1 AS DECIMAL(38,30)) AS precise, [CAST('\\x00\\xff' AS BLOB)] AS blobs)
                  TO '{d}/typed.parquet' (FORMAT parquet)""")
     (d / "secret.txt").write_text("do not serve me")
+    (d / "odd?name#.db").write_bytes((d / "side.db").read_bytes())
     metadata = {"plugins": {"datasette-duckdb": {"inv": {
         "parquet": {"records": f"{d}/records/**/*.parquet", "nokey": f"{d}/nokey.parquet", "typed": f"{d}/typed.parquet"},
-        "attach": {"side": str(d / "side.db")},
+        "attach": {"side": str(d / "side.db"), "odd": str(d / "odd?name#.db")},
+        "exclude": ["pairs"],
         "primary_keys": {"records": "id", "typed": "id"},
         "foreign_keys": {"records": {"doc_id": "docs.id"}},
     }}}}
@@ -208,7 +210,7 @@ async def test_string_literals_are_never_rewritten(ds):
 async def test_json_each_keeps_sqlite_columns_and_types(ds):
     rows = await sql(ds, "select key, value, type from json_each('[10, \"x\", [1], true]')")
     assert [(r["key"], r["value"], r["type"]) for r in rows] == [
-        ("0", "10", "integer"), ("1", "x", "text"), ("2", "[1]", "array"), ("3", "true", "true")]
+        ("0", "10", "integer"), ("1", "x", "text"), ("2", "[1]", "array"), ("3", "1", "true")]
     assert (await sql(ds, "select json_type('[1]') as t"))[0]["t"] == "array"
 
 
@@ -242,3 +244,76 @@ def test_bad_foreign_key_config_is_explained(tmp_path):
     from datasette_duckdb.database import DuckDBDatabase
     with pytest.raises(ValueError, match="expected 'table.column'"):
         DuckDBDatabase(Datasette(), "x", {"parquet": {"x": f"{tmp_path}/x.parquet"}, "foreign_keys": {"x": {"id": "nodot"}}})
+
+
+# ---------- round 2 of review ----------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", [
+    "select 1; drop view records",
+    "select 1; copy (select 42) to '{d}/records/month=2022-01/data_0.parquet' (format csv)",
+    "select 1 as x; create table t2 as select 1",
+    "select * from side.main.pairs",            # excluded table, reached through the attached catalog
+    "select * from side.pairs",
+    "select * from '{d}/nokey.parquet'",          # replacement scan of a file
+    "select * from sqlite_scan('{d}/side.db', 'pairs')",
+    "select * from duckdb_settings()",
+    "select current_setting('allowed_paths') as p",
+])
+async def test_only_single_selects_over_exposed_tables(ds, query):
+    r = await ds.client.get("/inv.json", params={"sql": query.format(d=ds._test_dir), "_shape": "array"})
+    assert r.status_code == 400, r.text[:300]
+    # and nothing was changed
+    assert (await sql(ds, "select count(*) as n from records"))[0]["n"] == 300
+
+
+@pytest.mark.asyncio
+async def test_allowed_query_shapes_still_work(ds):
+    rows = await sql(ds, "with x as (select id from records where id < 3) select x.id, s.v from x, "
+                         "(select 1 as v) s join range(1) r on true, generate_series(1, 1) g order by 1")
+    assert [r["id"] for r in rows] == [1, 2]
+    assert (await sql(ds, "select count(*) as n from docs_fts_archive"))[0]["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_cursors_on_one_connection_are_independent(ds):
+    db = ds.databases["inv"]
+    def run(conn):
+        a = conn.execute("select 1 as a")
+        b = conn.execute("select 2 as b, 3 as c")
+        return a.fetchone(), b.fetchone()
+    a, b = await db.execute_fn(run)
+    assert (tuple(a), a.keys(), tuple(b)) == ((1,), ["a"], (2, 3))
+
+
+@pytest.mark.asyncio
+async def test_date_modifiers(ds):
+    rows = await sql(ds, "select date('2022-01-31', '+1 day') as a, date('2022-01-31', '+1 month', 'start of month') as b, "
+                         "date('2022-03-15 10:00:00', '-1 year') as c, date('not a date') as d")
+    assert rows == [{"a": "2022-02-01", "b": "2022-02-01", "c": "2021-03-15", "d": None}]
+    r = await ds.client.get("/inv.json", params={"sql": "select date('2022-01-01', 'weekday 0')"})
+    assert r.status_code == 400 and "not supported" in r.text
+
+
+@pytest.mark.asyncio
+async def test_inner_cte_with_literal_inside(ds):
+    rows = await sql(ds, "with inner as (select id, 'x' as tag from records where id < 3) select [inner].id from inner order by 1")
+    assert [r["id"] for r in rows] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_function_names_inside_quoted_identifiers_untouched(ds):
+    rows = await sql(ds, 'select 1 as "json_type(tags)", 2 as [json_each(x)]')
+    assert rows == [{"json_type(tags)": 1, "json_each(x)": 2}]
+
+
+@pytest.mark.asyncio
+async def test_unterminated_string_is_a_clean_error(ds):
+    r = await ds.client.get("/inv.json", params={"sql": "select 'unfinished"})
+    assert r.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_sqlite_filename_with_uri_characters(ds):
+    data = (await get(ds, "/inv.json")).json()
+    assert "docs" in {t["name"] for t in data["tables"]}  # 'odd?name#.db' attached and introspected without error

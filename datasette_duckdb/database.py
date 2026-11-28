@@ -7,9 +7,12 @@ depends on the exact SQL strings Datasette happens to use internally.
 from __future__ import annotations
 
 import glob as globlib
+import json
 import os
 import sqlite3
-from collections import defaultdict
+import threading
+from collections import OrderedDict, defaultdict
+from pathlib import Path
 
 import duckdb
 from datasette.database import Database
@@ -35,13 +38,41 @@ CREATE OR REPLACE MACRO sqlite_json_type_name(t, v) AS CASE t
     WHEN 'BOOLEAN' THEN CASE WHEN CAST(v AS VARCHAR) = 'true' THEN 'true' ELSE 'false' END
     ELSE 'integer' END;
 CREATE OR REPLACE MACRO sqlite_json_type(j) AS sqlite_json_type_name(json_type(CAST(j AS JSON)), CAST(j AS JSON));
+-- value/atom are text: DuckDB columns have one type, while SQLite's json_each mixes integer, real
+-- and text per row. Booleans follow SQLite (1/0). Compare numerically with CAST(value AS ...).
+CREATE OR REPLACE MACRO sqlite_json_scalar(t, v) AS CASE
+    WHEN t = 'BOOLEAN' THEN CASE WHEN CAST(v AS VARCHAR) = 'true' THEN '1' ELSE '0' END
+    WHEN t IN ('ARRAY', 'OBJECT') THEN CAST(v AS VARCHAR)
+    ELSE v ->> '$' END;
 CREATE OR REPLACE MACRO sqlite_json_each(j) AS TABLE
-    SELECT key,
-           CASE WHEN type IN ('ARRAY', 'OBJECT') THEN CAST(value AS VARCHAR) ELSE value ->> '$' END AS value,
-           sqlite_json_type_name(type, value) AS type,
-           atom ->> '$' AS atom, id, parent, fullkey, path
+    SELECT key, sqlite_json_scalar(type, value) AS value, sqlite_json_type_name(type, value) AS type,
+           CASE WHEN type IN ('ARRAY', 'OBJECT') THEN NULL ELSE sqlite_json_scalar(type, value) END AS atom,
+           id, parent, fullkey, path
     FROM json_each(CAST(j AS JSON));
 """
+
+
+# Table functions user SQL may call. Everything that reads files or exposes server state
+# (read_csv, read_text, sqlite_scan, duckdb_settings, ...) is absent on purpose.
+ALLOWED_TABLE_FUNCTIONS = frozenset({"sqlite_json_each", "json_each", "json_tree", "range", "generate_series", "unnest"})
+# Scalar functions that reveal server configuration (current_setting would list file paths).
+DENIED_FUNCTIONS = frozenset({"current_setting", "getenv"})
+
+
+def _walk_refs(node, refs, ctes, functions):
+    if isinstance(node, dict):
+        if node.get("type") in ("BASE_TABLE", "TABLE_FUNCTION"):
+            refs.append(node)
+        if node.get("class") == "FUNCTION" and node.get("function_name"):
+            functions.add(node["function_name"].lower())
+        cte_map = node.get("cte_map")
+        if isinstance(cte_map, dict):
+            ctes.update(m.get("key", "").lower() for m in cte_map.get("map", []))
+        for v in node.values():
+            _walk_refs(v, refs, ctes, functions)
+    elif isinstance(node, list):
+        for v in node:
+            _walk_refs(v, refs, ctes, functions)
 
 
 def _setting_value(v) -> str:
@@ -70,6 +101,8 @@ class DuckDBDatabase(Database):
         self._fks: dict[str, list[dict]] = defaultdict(list)  # table -> outgoing fks
         self._files: list[str] = []
         self._sqlite_files: list[str] = []
+        self._checked: OrderedDict[str, str | None] = OrderedDict()
+        self._checked_lock = threading.Lock()
         self._base = duckdb.connect(config.get("file", ":memory:"), read_only=bool(config.get("file")))
         for k, v in (config.get("settings") or {}).items():
             self._base.execute(f"SET {k} = {_setting_value(v)}")
@@ -158,7 +191,8 @@ class DuckDBDatabase(Database):
         self._files.append(path)
         self._sqlite_files.append(path)
         self._base.execute(f"ATTACH {_lit(path)} AS {_q(alias)} (TYPE sqlite, READ_ONLY)")
-        lite = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        # as_uri() percent-encodes characters like '?' and '#' that would otherwise end the path
+        lite = sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)
         rows = lite.execute("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table','view')").fetchall()
         # FTS virtual tables and their shadow tables are SQLite-internal; DuckDB can't query them.
         skip = {n for n, _t, sql in rows if sql and "VIRTUAL TABLE" in sql.upper()}
@@ -195,6 +229,58 @@ class DuckDBDatabase(Database):
                 self._fks[name].append({"column": frm, "other_table": other, "other_column": to,
                                         "on_update": on_update, "on_delete": on_delete, "match": match})
         lite.close()
+
+    # ---------- what user SQL may do ----------
+    def check_query(self, raw, sql: str) -> None:
+        """Raise sqlite3.OperationalError unless `sql` is exactly one SELECT reading only this
+        database's exposed tables. Uses DuckDB's own parser, the one that will execute the query, so
+        nothing the translator does (or misses) can widen access. Enforces: no extra statements
+        (`select 1; drop view t`, `...; copy ... to`), no other catalogs (excluded or attached tables
+        reached as alias.main.t), no file scans ('x.parquet', read_csv, sqlite_scan), no settings."""
+        with self._checked_lock:
+            if sql in self._checked:
+                self._checked.move_to_end(sql)
+                problem = self._checked[sql]
+                if problem:
+                    raise sqlite3.OperationalError(problem)
+                return
+        problem = self._find_problem(raw, sql)
+        with self._checked_lock:
+            self._checked[sql] = problem
+            if len(self._checked) > 4096:
+                self._checked.popitem(last=False)
+        if problem:
+            raise sqlite3.OperationalError(problem)
+
+    def _find_problem(self, raw, sql: str):
+        try:
+            statements = duckdb.extract_statements(sql)
+        except duckdb.Error as e:
+            return str(e)
+        if len(statements) != 1:
+            return "Only a single SQL statement is allowed"
+        if statements[0].type != duckdb.StatementType.SELECT:
+            return "Only SELECT queries are allowed (this database is read-only)"
+        tree = json.loads(raw.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0])
+        if tree.get("error"):
+            return tree.get("error_message") or "Could not parse query"
+        refs, ctes, functions = [], set(), set()
+        _walk_refs(tree, refs, ctes, functions)
+        allowed = {n.lower() for n in self._tables} | {"sqlite_master"} | ctes
+        for ref in refs:
+            if ref["type"] == "TABLE_FUNCTION":
+                fn = (ref.get("function") or {}).get("function_name", "").lower()
+                if fn not in ALLOWED_TABLE_FUNCTIONS:
+                    return f"Table function {fn}() is not available"
+                continue
+            catalog, schema, name = ref.get("catalog_name") or "", ref.get("schema_name") or "", ref.get("table_name") or ""
+            if catalog.lower() not in ("", "memory") or schema.lower() not in ("", "main") or name.lower() not in allowed:
+                full = ".".join(x for x in (catalog, schema, name) if x)
+                return f"Table {full} is not available"
+        denied = functions & DENIED_FUNCTIONS
+        if denied:
+            return f"Function {sorted(denied)[0]}() is not available"
+        return None
 
     # ---------- connections ----------
     def connect(self, write=False):
